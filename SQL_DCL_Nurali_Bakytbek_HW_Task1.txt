@@ -1,0 +1,159 @@
+Task 1. Security precautions in dvdrental database
+
+I checked the database (PostgreSQL 16) before doing any changes from tasks 2 and 3.
+
+
+1. Users and roles
+
+SELECT rolname, rolsuper, rolinherit, rolcreaterole, rolcreatedb, rolcanlogin,
+       rolconnlimit, rolvaliduntil, rolbypassrls
+FROM pg_roles
+WHERE rolname NOT LIKE 'pg\_%'
+ORDER BY 1;
+
+ rolname  | rolsuper | rolinherit | rolcreaterole | rolcreatedb | rolcanlogin | rolconnlimit | rolvaliduntil | rolbypassrls
+----------+----------+------------+---------------+-------------+-------------+--------------+---------------+--------------
+ postgres | t        | t          | t             | t           | t           |           -1 |               | t
+
+SELECT r.rolname AS role, m.rolname AS member
+FROM pg_auth_members am
+JOIN pg_roles r ON r.oid = am.roleid
+JOIN pg_roles m ON m.oid = am.member
+WHERE m.rolname NOT LIKE 'pg\_%';
+
+(0 rows)
+
+There is only one user, postgres, and it is a superuser that can do everything
+(create roles, create databases, bypass RLS). It has no connection limit (-1) and no
+password expiry. Besides it there are only the built-in pg_* roles (pg_read_all_data,
+pg_write_all_data, pg_monitor etc.), nobody is a member of them. So there is no
+separation of users at all, everyone who works with the database would use postgres.
+
+
+2. Table-level privileges
+
+SELECT grantee, privilege_type, COUNT(*) AS tables
+FROM information_schema.role_table_grants
+WHERE table_schema = 'public'
+GROUP BY 1, 2
+ORDER BY 1, 2;
+
+ grantee  | privilege_type | tables
+----------+----------------+--------
+ postgres | DELETE         |     28
+ postgres | INSERT         |     28
+ postgres | REFERENCES     |     28
+ postgres | SELECT         |     28
+ postgres | TRIGGER        |     28
+ postgres | TRUNCATE       |     28
+ postgres | UPDATE         |     28
+
+(28 = 21 tables + 7 views)
+
+SELECT tablename, tableowner FROM pg_tables WHERE schemaname = 'public';
+
+all 21 tables are owned by postgres
+
+SELECT nspname, nspacl FROM pg_namespace WHERE nspname = 'public';
+
+ nspname |                            nspacl
+---------+---------------------------------------------------------------
+ public  | {pg_database_owner=UC/pg_database_owner,=U/pg_database_owner}
+
+All tables belong to postgres and only postgres has privileges on them. Nothing is
+granted to PUBLIC on tables, so a new user would not see data by default, this is good.
+But schema public gives USAGE to everyone (=U), so any user can see the list of tables
+and their structure. Also functions in PostgreSQL get EXECUTE for PUBLIC by default.
+
+
+3. Row-level security
+
+SELECT relname, relrowsecurity, relforcerowsecurity
+FROM pg_class c
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE nspname = 'public' AND relkind IN ('r', 'p')
+ORDER BY 1;
+
+relrowsecurity = f and relforcerowsecurity = f for all 21 tables
+
+SELECT * FROM pg_policies;
+
+(0 rows)
+
+SHOW row_security;   -> on
+
+RLS is not used. The setting row_security is on, but no table has RLS enabled and
+there are no policies. So if a user gets SELECT on a table, he sees all rows, for
+example all payments of all customers.
+
+
+4. Database-level settings
+
+SELECT datname, datallowconn, datconnlimit, pg_get_userbyid(datdba) AS owner, datacl
+FROM pg_database
+ORDER BY 1;
+
+  datname  | datallowconn | datconnlimit |  owner   |               datacl
+-----------+--------------+--------------+----------+-------------------------------------
+ dvdrental | t            |           -1 | postgres |
+ postgres  | t            |           -1 | postgres |
+ template0 | f            |           -1 | postgres | {=c/postgres,postgres=CTc/postgres}
+ template1 | t            |           -1 | postgres | {=c/postgres,postgres=CTc/postgres}
+
+SELECT name, setting FROM pg_settings
+WHERE name IN ('password_encryption', 'listen_addresses', 'port', 'ssl', 'max_connections',
+               'log_connections', 'superuser_reserved_connections', 'row_security');
+
+              name              |    setting
+--------------------------------+---------------
+ listen_addresses               | localhost
+ log_connections                | off
+ max_connections                | 100
+ password_encryption            | scram-sha-256
+ port                           | 5432
+ row_security                   | on
+ ssl                            | off
+ superuser_reserved_connections | 3
+
+SELECT type, database, user_name, address, auth_method FROM pg_hba_file_rules;
+
+ type  |   database    | user_name |  address  | auth_method
+-------+---------------+-----------+-----------+-------------
+ local | {all}         | {all}     |           | trust
+ host  | {all}         | {all}     | 127.0.0.1 | trust
+ host  | {all}         | {all}     | ::1       | trust
+ local | {replication} | {all}     |           | trust
+ host  | {replication} | {all}     | 127.0.0.1 | trust
+ host  | {replication} | {all}     | ::1       | trust
+
+datacl of dvdrental is empty, that means default privileges: PUBLIC has CONNECT and
+TEMP, so every role in the cluster can connect to the database. There is no connection
+limit on the database (-1), only the server limit of 100 connections. The server listens
+only on localhost, which is good. Passwords would be stored as scram-sha-256, but in
+pg_hba all connections use trust, so the password is not checked at all. SSL is off and
+connections are not logged.
+
+
+5. Conclusion
+
+For a local training database this is fine, but for real use it is risky:
+
+1) trust authentication in pg_hba.conf. Anyone who can connect to the server can log in
+as postgres without a password and get full access. This is the main vulnerability.
+Improvement: change auth_method to scram-sha-256 for all lines and set a strong
+password for postgres.
+
+2) only one superuser for everything. If the application or a person uses postgres,
+one mistake or one leaked password gives access to all data and can even drop the
+database. Improvement: create separate roles with only needed privileges (like in
+task 2) and use postgres only for administration.
+
+3) PUBLIC can connect to dvdrental and use schema public. Improvement:
+REVOKE CONNECT ON DATABASE dvdrental FROM PUBLIC; and grant CONNECT only to needed roles.
+
+4) no RLS, so a role with SELECT on payment sees payments of all customers.
+Improvement: enable RLS on tables with personal data (customer, rental, payment), like
+in task 3.
+
+5) ssl off and log_connections off. Improvement: turn on ssl if the server is reached
+over the network and turn on log_connections to see who connects.
