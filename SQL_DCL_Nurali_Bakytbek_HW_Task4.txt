@@ -1,0 +1,86 @@
+Task 4
+
+1. How can one restrict access to certain columns of a database table?
+
+In PostgreSQL privileges can be given not only on the whole table but on some columns.
+Then the user can read or change only these columns, and if he asks for another column
+he gets "permission denied". Another way is to create a view with only the allowed
+columns and give access to the view instead of the table.
+
+Example in dvd_rental:
+GRANT SELECT (customer_id, first_name, last_name, store_id) ON public.customer TO rentaluser;
+SELECT first_name, last_name FROM public.customer;   -- works
+SELECT email FROM public.customer;                    -- permission denied
+
+I also used it in task 2: GRANT SELECT (rental_id) ON public.rental TO rental, so the
+group can find a row for UPDATE but cannot read the other columns.
+
+Real scenario: in a shop or a telecom company, call center workers need the client name
+and contract number, but they should not see passport data, card data or the address.
+Column privileges or a view hide these columns.
+
+
+2. What is the difference between user identification and user authentication?
+
+Identification is when the user says who he is, for example gives the username.
+Authentication is when the system checks that it is really him, for example checks the
+password. First the user is identified, then authenticated, and only after that the
+database checks his privileges (authorization).
+
+Example in dvd_rental: when I connect with psql -U rentaluser -d dvdrental, the username
+rentaluser is the identification. Then PostgreSQL looks at pg_hba.conf, and if the method
+is scram-sha-256 it asks for the password 'rentalpassword', this is authentication. With
+trust (like in task 1) there is only identification, anyone can say "I am postgres".
+
+Real scenario: in internet banking the login or phone number identifies the client,
+and the password plus SMS code authenticates him.
+
+
+3. What are the recommended authentication protocols for PostgreSQL?
+
+Authentication is set in pg_hba.conf. Recommended methods:
+1) scram-sha-256 - the main password method. The password is not sent in plain text
+and is stored as a salted hash. md5 is older and weaker, PostgreSQL is going to remove it,
+and password sends the password as plain text.
+2) cert - SSL client certificates, the user logs in with a certificate instead of a password.
+3) gss (Kerberos) or ldap/radius - for companies, so users log in with their domain account.
+4) peer - for local connections on Linux, the OS user must have the same name as the db user.
+trust should not be used anywhere except a local test database. Also hostssl should be
+used for network connections so the traffic is encrypted.
+
+Example in dvd_rental, line in pg_hba.conf:
+host    dvdrental    rentaluser    0.0.0.0/0    scram-sha-256
+and SET password_encryption = 'scram-sha-256' before CREATE ROLE ... PASSWORD.
+
+Real scenario: in a company employees connect to the database with their Active Directory
+account through Kerberos or LDAP, so when somebody leaves the company his account is
+disabled in one place and he loses access to all databases.
+
+
+4. What is proxy authentication in PostgreSQL and what is it for? Why does it make
+the role-based access control easier to implement?
+
+Proxy authentication means that the application connects to the database with one
+technical login (a proxy user), and then works on behalf of the real user by switching
+to his role with SET ROLE. The proxy user itself has almost no privileges, it is only a
+member of the user roles. PostgreSQL also has user name maps in pg_ident.conf, where one
+system user can log in as another database user, and poolers like PgBouncer work in a
+similar way.
+
+Example in dvd_rental:
+CREATE ROLE app_proxy LOGIN PASSWORD 'proxypassword' NOINHERIT;
+GRANT client_mary_smith TO app_proxy;
+-- the web app connects as app_proxy, Mary logs into the website, then:
+SET ROLE client_mary_smith;
+SELECT * FROM public.rental;   -- RLS from task 3 shows only her rentals
+RESET ROLE;
+
+It makes RBAC easier because the application does not need a separate connection and
+password for each user. There is one connection (or one pool), but every query still
+runs with the privileges and RLS policies of the real user's role. So the rules are kept
+in one place, in the database roles and policies, and not written again in the
+application code. Also logs show which role really did the query.
+
+Real scenario: a web application for a video rental shop or online store keeps a
+connection pool with one login. When a customer opens "my rentals", the app does
+SET ROLE to his role, and the database itself makes sure he sees only his own data.
